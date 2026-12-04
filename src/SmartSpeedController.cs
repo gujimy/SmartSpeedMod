@@ -45,6 +45,16 @@ namespace SmartSpeedMod
         private bool _timerDetectEnabled = true;
         private bool _notifyEnabled = true;
         private bool _smartEnabled = true;
+        private bool _allowCoexist;                // 是否与 SpeedHackMod 共存（默认 false）
+        private bool _turnClockEnabled = true;     // 内置回合时钟补偿总开关
+
+        // 内置回合时钟补偿（原生变速时让倒计时按真实时间走）
+        private TurnClockCompensator _turnClock;
+        private bool _turnClockActive;             // 是否实际启用（外部 TurnClockMod 存在时让渡）
+        private bool _turnClockChecked;            // 是否已做过让渡检测
+        private double _lastConfirmedSpeed = 1.0;  // 最近一次确认的原生倍率（未确认则本帧不补偿）
+        private double _lastSpeedConfirmAt;        // 倍率读取节流（真实时间秒）
+
         private KeyCode _speedUpKey = KeyCode.Equals;
         private KeyCode _speedDownKey = KeyCode.Minus;
 
@@ -59,16 +69,7 @@ namespace SmartSpeedMod
         private DateTime _lastSpeedRequestAt;
         private bool _ready;
         private bool _eventsHooked;
-
-        // 动画同步：恢复 1x 时强制还原 SpeedHackMod 的独立动画加速
-        private object _speedHackController;       // SpeedHackMod.SpeedHackController 实例
-        private MethodInfo _updateUnityAnimations; // 私有 UpdateUnityAnimations()
-        private FieldInfo _fieldActiveSpeed;       // 私有 _activeSpeed
-        private FieldInfo _fieldUnityTarget;       // 私有 _unityTargetSpeed
-        private FieldInfo _fieldUseUnitySpeed;     // 私有 _useUnitySpeed
-        private bool _animSyncResolved;
-        private bool _animSyncEnabled = true;      // 是否启用动画同步修复
-        private bool _animSyncWarned;
+        private bool _disabledByConflict;          // 检测到 SpeedHackMod 冲突而停用
 
         private float _nextPollAt;
         private float _nextKeyRepeatAt;
@@ -78,13 +79,25 @@ namespace SmartSpeedMod
         private const float SaveDelaySec = 1.0f;
         private float _saveAt;
 
-        public override string Version => "1.0.0";
+        public override string Version => "1.0.1";
         public override string Name => "SmartSpeedMod";
 
         public override void OnInitialize()
         {
             _config = Config;
             LoadConfig();
+
+            // 与内置 SpeedHackMod 互斥：它会把原生倍率>1x 主动压回 1x，导致本模组加速失效/反复拉锯。
+            // 默认检测到即报错并停用本模组；确需共存可在 config.json 设 allowCoexist=true（不推荐）。
+            if (!_allowCoexist && IsSpeedHackModPresent())
+            {
+                _disabledByConflict = true;
+                Log.Error("检测到内置 SpeedHackMod，二者会争夺原生时钟倍率导致加速失效。");
+                Log.Error("请在模组管理器停用 SpeedHackMod（或本模组）；确需共存请在 config.json 设 allowCoexist=true。");
+                try { UiService.Notify("智能倍速已停用：请先关闭 SpeedHackMod", UiNotificationLevel.Error, 6f, Context); }
+                catch { }
+                return; // 不挂钩事件、不初始化 HUD、不进入 ready
+            }
 
             if (_showHud)
             {
@@ -110,7 +123,7 @@ namespace SmartSpeedMod
 
         public override void OnUpdate()
         {
-            if (!_ready) return;
+            if (!_ready || _disabledByConflict) return;
             try
             {
                 if (_config.ReloadIfChanged())
@@ -125,7 +138,12 @@ namespace SmartSpeedMod
                     _nextPollAt = now + PollInterval;
                     // 局内判定（大厅/房间/结算等不算局内）
                     bool wasInGame = _inGame;
-                    _settlementPanelActive = SimpleSingletonProvider<UIManager>.inst?.currentPanel is BattleSettlementPanel;
+                    // 结算点赞面板单独排除：多人(BattleSettlementPanel) 与 吉星小镇(SinglePlayerSettlementPanel) 都要算。
+                    // 用类型名判断，避免硬引用两个不同程序集类型；与 IsInGame 无关，始终优先排除。
+                    var panel = SimpleSingletonProvider<UIManager>.inst?.currentPanel;
+                    string panelName = panel != null ? panel.GetType().Name : null;
+                    _settlementPanelActive = panelName == "BattleSettlementPanel" ||
+                                             panelName == "SinglePlayerSettlementPanel";
                     _inGame = !_settlementPanelActive && IsInGame();
                     if (wasInGame && !_inGame)
                         ResetCountdownState();
@@ -149,17 +167,73 @@ namespace SmartSpeedMod
             }
         }
 
+        public override void OnLateUpdate()
+        {
+            if (!_ready || _disabledByConflict || !_turnClockEnabled || _turnClock == null) return;
+            try
+            {
+                // 让渡检测：外部 TurnClockMod 已接管原生时钟补偿时，我们不再重复补偿（否则叠加 push 会让倒计时变慢）。
+                if (!_turnClockChecked)
+                {
+                    _turnClockChecked = true;
+                    _turnClockActive = !IsExternalTurnClockActive();
+                    Log.Info(_turnClockActive
+                        ? "内置回合时钟已启用（未检测到外部 TurnClockMod）"
+                        : "检测到外部 TurnClockMod，内置回合时钟已让渡，避免重复补偿");
+                }
+                if (!_turnClockActive) return;
+
+                // 倍率读取节流：0.2s 一次；TryGetSpeed 为 false = 未知，本帧只观察不补偿。
+                double realNow = DateTime.UtcNow.Ticks / 10000000.0;
+                if (realNow - _lastSpeedConfirmAt >= 0.2)
+                {
+                    _lastSpeedConfirmAt = realNow;
+                    double confirmed;
+                    if (SpeedHack.TryGetSpeed(out confirmed) && confirmed >= 1.0 && confirmed <= 100.0)
+                        _lastConfirmedSpeed = confirmed;
+                }
+                _turnClock.Tick(_lastConfirmedSpeed);
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("回合时钟补偿异常（已降级）: " + ex.Message);
+            }
+        }
+
+        /// <summary>外部 TurnClockMod 是否已启用并接管原生时钟补偿。</summary>
+        private static bool IsExternalTurnClockActive()
+        {
+            try
+            {
+                ModContext ctx = ModRegistry.Get("TurnClockMod");
+                if (ctx == null || ctx.Mod == null) return false;
+                // enabled=false 或 dryRun=true 时视为未接管
+                if (!ctx.Config.GetBool("enabled", true)) return false;
+                if (ctx.Config.GetBool("dryRun", false)) return false;
+                return true;
+            }
+            catch { return false; }
+        }
+
         public override void OnUnload()
         {
             UnhookEvents();
-            try { SpeedHack.SetSpeed(_smartEnabled ? _targetSpeed : 1.0); }
-            catch { }
+            if (_turnClock != null) { _turnClock.Clear(); _turnClock = null; }
+            // 因冲突停用时绝不触碰倍率（避免干扰 SpeedHackMod）。
+            if (!_disabledByConflict)
+            {
+                try { SpeedHack.SetSpeed(1.0); }
+                catch { }
+            }
             if (_hud != null) { try { _hud.Clear(); } catch { } _hud = null; }
-            SaveConfig();
-            Log.Info("智能倍速已卸载，倍率已恢复");
+            Log.Info("智能倍速已卸载" + (_disabledByConflict ? "（此前因冲突停用）" : "，倍率已恢复 1x"));
         }
 
-        public override void OnConfigChanged() { LoadConfig(); }
+        public override void OnConfigChanged()
+        {
+            if (_disabledByConflict) return;
+            LoadConfig();
+        }
 
         // ---------- 配置 ----------
 
@@ -173,10 +247,20 @@ namespace SmartSpeedMod
             _speedDownKey = (KeyCode)_config.GetInt("speedDownKey", (int)KeyCode.Minus);
 
             _accelerateInGameOnly = _config.GetBool("accelerateInGameOnly", true);
+            _allowCoexist = _config.GetBool("allowCoexist", false);
+            _turnClockEnabled = _config.GetBool("turnClockEnabled", true);
             bool newShowHud = _config.GetBool("showHud", true);
             _hudX = _config.GetFloat("hudX", 0f);
             _hudY = _config.GetFloat("hudY", 0f);
             _hudFontSize = _config.GetInt("hudFontSize", 30);
+
+            if (_turnClock == null) _turnClock = new TurnClockCompensator();
+            _turnClock.Enabled = _turnClockEnabled;
+            _turnClock.HeroSelect = _config.GetBool("turnClockHeroSelect", true);
+            _turnClock.Settlement = _config.GetBool("turnClockSettlement", true);
+            _turnClock.RoomWait = _config.GetBool("turnClockRoomWait", true);
+            _turnClock.StoryAuto = _config.GetBool("turnClockStoryAuto", true);
+            _turnClockChecked = false; // 配置变化后重新评估让渡
 
             if (newShowHud && _hud == null && _ready)
             {
@@ -197,6 +281,8 @@ namespace SmartSpeedMod
             _config.Set("notify", _notifyEnabled);
             _config.Set("smartEnabled", _smartEnabled);
             _config.Set("accelerateInGameOnly", _accelerateInGameOnly);
+            _config.Set("allowCoexist", _allowCoexist);
+            _config.Set("turnClockEnabled", _turnClockEnabled);
             _config.Set("showHud", _showHud);
             _config.Set("hudX", _hudX);
             _config.Set("hudY", _hudY);
@@ -246,15 +332,12 @@ namespace SmartSpeedMod
             _lastRequestedSpeed = wanted;
             // 给 SDK 留出接收回执和内部重试的时间，不持续覆盖待确认请求。
             _lastSpeedRequestAt = now;
+
             if (SpeedHack.SetSpeed(wanted))
             {
                 _speedSetFailed = false;
                 _awaitingSpeedAck = true;
                 _appliedSpeed = wanted;
-                if (changed)
-                {
-                    SyncSpeedHackAnimations(wanted);
-                }
             }
             else
             {
@@ -262,59 +345,23 @@ namespace SmartSpeedMod
             }
         }
 
-        /// <summary>
-        /// 修复"抉择时进度恢复 1x 但 UI/独立动画仍在加速"的问题。
-        /// 根因：SpeedHackMod 用 FairyUiTimeScaleBridge / IndependentAnimationBridge
-        /// 独立加速了 UI 过渡与动画组件，这些状态只在它自己的倍率降为 1 时才 Restore。
-        /// 我们反射把它的倍率字段临时压到 1（抉择期间），触发它 Restore 动画；
-        /// 抉择结束后我们再把这些字段还原为我们的目标倍率，动画随之恢复加速。
-        /// 全程 try/catch，失败安全降级，不影响本 mod 核心功能。
-        /// </summary>
-        private void SyncSpeedHackAnimations(double speed)
+        /// <summary>检测内置 SpeedHackMod 是否已注册（按 ModId 大小写不敏感匹配）。</summary>
+        private static bool IsSpeedHackModPresent()
         {
-            if (!_animSyncEnabled) return;
             try
             {
-                if (!_animSyncResolved)
+                foreach (var ctx in ModRegistry.All)
                 {
-                    _animSyncResolved = true;
-                    ModContext shCtx = ModRegistry.Get("SpeedHackMod");
-                    if (shCtx != null && shCtx.Mod != null)
-                    {
-                        _speedHackController = shCtx.Mod;
-                        Type t = _speedHackController.GetType();
-                        const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
-                        _updateUnityAnimations = t.GetMethod("UpdateUnityAnimations", flags);
-                        _fieldActiveSpeed = t.GetField("_activeSpeed", flags);
-                        _fieldUnityTarget = t.GetField("_unityTargetSpeed", flags);
-                        _fieldUseUnitySpeed = t.GetField("_useUnitySpeed", flags);
-                    }
-                }
-                if (_speedHackController == null) return;
-
-                // 把 SpeedHackMod 的内部倍率对齐到我们当前生效的倍率。
-                // 这样它每帧的 UpdateUnityAnimations 会据此正确 Restore/加速动画。
-                if (_fieldActiveSpeed != null)
-                    _fieldActiveSpeed.SetValue(_speedHackController, speed);
-                if (_fieldUnityTarget != null && _fieldUseUnitySpeed != null)
-                {
-                    bool useUnity = (_fieldUseUnitySpeed.GetValue(_speedHackController) is bool) && (bool)_fieldUseUnitySpeed.GetValue(_speedHackController);
-                    if (useUnity)
-                        _fieldUnityTarget.SetValue(_speedHackController, speed);
-                }
-                if (_updateUnityAnimations != null)
-                    _updateUnityAnimations.Invoke(_speedHackController, null);
-            }
-            catch (Exception ex)
-            {
-                if (!_animSyncWarned)
-                {
-                    _animSyncWarned = true;
-                    Log.Warn("动画同步失败（已降级，动画可能与进度不同步）: " + ex.Message);
+                    string id = ctx != null ? ctx.ModId : null;
+                    if (!string.IsNullOrEmpty(id) &&
+                        (id.Equals("SpeedHackMod", StringComparison.OrdinalIgnoreCase) ||
+                         id.Equals("SpeedHack", StringComparison.OrdinalIgnoreCase)))
+                        return true;
                 }
             }
+            catch { }
+            return false;
         }
-
         // ---------- 热键 ----------
 
         private void HandleKeys()

@@ -10,9 +10,15 @@
     "hudY": "HUD 距底部的像素距离,默认 0",
     "hudFontSize": "HUD 字号,10~64,默认 30(右下角方形小块)",
     "speedUpKey": "加速热键的 UnityEngine.KeyCode 数值(默认 61 = Equals 键)",
-    "speedDownKey": "减速热键的 UnityEngine.KeyCode 数值(默认 45 = Minus 键)"
+    "speedDownKey": "减速热键的 UnityEngine.KeyCode 数值(默认 45 = Minus 键)",
+    "allowCoexist": "【冲突开关】是否与内置 SpeedHackMod 共存。默认 false：检测到 SpeedHackMod 即报错并停用本模组。二者会争夺原生倍率导致加速失效，强烈建议停用 SpeedHackMod 而不是开此开关",
+    "turnClockEnabled": "内置回合时钟补偿总开关：原生变速时把各类倒计时按真实时间走(我方操作窗口/选人/结算/房间等待/剧情)。检测到外部 TurnClockMod 时自动让渡,true/false",
+    "turnClockHeroSelect": "补偿选人界面自动确认倒计时,true/false",
+    "turnClockSettlement": "补偿结算界面自动翻页倒计时,true/false",
+    "turnClockRoomWait": "补偿房间等待/防挂机踢出倒计时,true/false",
+    "turnClockStoryAuto": "补偿剧情自动播放翻页倒计时,true/false"
   },
-  "speed": 2.0,
+  "speed": 7.0,
   "accelerateInGameOnly": true,
   "timerDetect": true,
   "notify": true,
@@ -22,5 +28,11 @@
   "hudY": 0,
   "hudFontSize": 30,
   "speedUpKey": 61,
-  "speedDownKey": 45
+  "speedDownKey": 45,
+  "allowCoexist": false,
+  "turnClockEnabled": true,
+  "turnClockHeroSelect": true,
+  "turnClockSettlement": true,
+  "turnClockRoomWait": true,
+  "turnClockStoryAuto": true
 }

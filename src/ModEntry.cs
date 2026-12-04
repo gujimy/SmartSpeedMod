@@ -5,10 +5,10 @@ using CesiumLoader.SDK.Mods;
 // 版本需与 SmartSpeedMod.json 的 version 保持一致。
 [assembly: ModManifest(
     "智能倍速",
-    version: "1.0.0",
+    version: "1.0.1",
     author: "喵喵酱",
-    description: "局内智能加速，自己抉择时恢复 1x，支持吉星小镇",
-    Permissions = ModPermission.ReadGameState | ModPermission.SpeedHack,
+    description: "局内智能加速+内置回合时钟补偿；与 SpeedHackMod 互斥",
+    Permissions = ModPermission.ReadGameState | ModPermission.SpeedHack | ModPermission.ModifyGameState,
     SdkVersion = "2.8.6",
     Platforms = ModPlatform.Windows)]
 
